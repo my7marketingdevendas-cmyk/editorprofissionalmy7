@@ -5,6 +5,11 @@ const SAMPLE_RATE = 16000;
 const FRAME_SAMPLES = SAMPLE_RATE * FRAME_SECONDS;
 const CUT_PREROLL = 0.12;
 const CUT_POSTROLL = 0.18;
+/** Fala de fundo (terceiros, mais distantes do microfone) fica bem abaixo da voz do apresentador. */
+const BACKGROUND_DROP_DB = 10;
+/** Sons curtos e isolados (ruído, palma, "ok" de terceiros) antes/depois da fala principal. */
+const STRAY_MAX_FRAMES = 20;
+const STRAY_MIN_GAP_FRAMES = 50;
 
 function percentile(values: number[], fraction: number): number {
   if (values.length === 0) return 0;
@@ -16,6 +21,46 @@ function percentile(values: number[], fraction: number): number {
 interface Run {
   start: number;
   end: number;
+}
+
+function runLevel(levels: number[], run: Run): number {
+  let sum = 0;
+  for (let index = run.start; index < run.end; index += 1) sum += levels[index] ?? 0;
+  return sum / Math.max(1, run.end - run.start);
+}
+
+/**
+ * Mantém somente o bloco de fala do apresentador: remove, nas pontas, trechos
+ * muito mais baixos que a voz principal (terceiros ao fundo) e sons curtos
+ * isolados longe do resto da fala. Pausas internas nunca são tocadas.
+ */
+export function mainSpeechRuns(runs: Run[], levels: number[]): Run[] {
+  if (runs.length < 2) return runs;
+  const activeLevels: number[] = [];
+  for (const run of runs) {
+    for (let index = run.start; index < run.end; index += 1) activeLevels.push(levels[index] ?? 0);
+  }
+  const reference = percentile(activeLevels, 0.75);
+  const stray = (run: Run, gap: number) => {
+    const weak = runLevel(levels, run) < reference - BACKGROUND_DROP_DB;
+    const shortAndIsolated = run.end - run.start <= STRAY_MAX_FRAMES && gap >= STRAY_MIN_GAP_FRAMES;
+    return weak || shortAndIsolated;
+  };
+  let first = 0;
+  let last = runs.length - 1;
+  while (first < last) {
+    const run = runs[first] as Run;
+    const next = runs[first + 1] as Run;
+    if (!stray(run, next.start - run.end)) break;
+    first += 1;
+  }
+  while (last > first) {
+    const run = runs[last] as Run;
+    const previous = runs[last - 1] as Run;
+    if (!stray(run, run.start - previous.end)) break;
+    last -= 1;
+  }
+  return runs.slice(first, last + 1);
 }
 
 function runsFromActivity(activity: boolean[]): Run[] {
@@ -92,11 +137,15 @@ export function analyzeSpeechWav(data: Uint8Array): SpeechAnalysis {
     else merged.push({ ...run });
   }
   const sustained = merged.filter((run) => run.end - run.start >= 6);
-  const first = sustained[0];
-  const last = sustained.at(-1);
+  const presenterRuns = mainSpeechRuns(sustained, levels);
+  const first = presenterRuns[0];
+  const last = presenterRuns.at(-1);
   if (!first || !last) {
     throw new Error("Não encontrei fala suficiente. Ajuste os dois cortes manualmente.");
   }
+  // Trechos descartados (ruído/terceiros nas pontas) não contam como fala.
+  for (let index = 0; index < first.start; index += 1) activity[index] = false;
+  for (let index = last.end; index < activity.length; index += 1) activity[index] = false;
   const duration = samples.length / SAMPLE_RATE;
   const speechStart = first.start * FRAME_SECONDS;
   const speechEnd = last.end * FRAME_SECONDS;

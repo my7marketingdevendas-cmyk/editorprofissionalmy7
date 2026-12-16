@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { analyzeSpeechWav } from "../lib/audio-analysis";
 
-function wave(duration: number, voiced: Array<readonly [number, number]>): Uint8Array {
+function wave(duration: number, voiced: Array<readonly [number, number, number?]>): Uint8Array {
   const sampleRate = 16000;
   const count = Math.floor(duration * sampleRate);
   const bytes = new Uint8Array(44 + count * 2);
@@ -16,8 +16,8 @@ function wave(duration: number, voiced: Array<readonly [number, number]>): Uint8
   text(36, "data"); view.setUint32(40, count * 2, true);
   for (let index = 0; index < count; index += 1) {
     const time = index / sampleRate;
-    const speaking = voiced.some(([start, end]) => time >= start && time < end);
-    const amplitude = speaking ? 0.35 : 0.0005;
+    const segment = voiced.find(([start, end]) => time >= start && time < end);
+    const amplitude = segment ? (segment[2] ?? 0.35) : 0.0005;
     const sample = Math.round(Math.sin(index * 0.07) * amplitude * 32767);
     view.setInt16(44 + index * 2, sample, true);
   }
@@ -38,5 +38,25 @@ describe("Detecção de atividade vocal", () => {
 
   it("não inventa cortes quando não existe fala suficiente", () => {
     expect(() => analyzeSpeechWav(wave(2, []))).toThrow("Não encontrei fala suficiente");
+  });
+
+  it("ignora terceiros falando baixo ao fundo antes e depois do apresentador", () => {
+    const result = analyzeSpeechWav(wave(8, [[0.4, 1.4, 0.02], [3, 4.2], [4.6, 6], [7, 7.6, 0.02]]));
+    expect(result.speechStart).toBeCloseTo(3, 1);
+    expect(result.speechEnd).toBeCloseTo(6, 1);
+    expect(result.cutIn).toBeGreaterThan(2.7);
+    expect(result.cutOut).toBeLessThan(6.5);
+  });
+
+  it("ignora um som curto e isolado longe da fala principal", () => {
+    const result = analyzeSpeechWav(wave(7, [[0.3, 0.55], [3, 4], [4.4, 5.5]]));
+    expect(result.speechStart).toBeCloseTo(3, 1);
+    expect(result.speechEnd).toBeCloseTo(5.5, 1);
+  });
+
+  it("não corta a pausa natural entre duas falas do apresentador", () => {
+    const result = analyzeSpeechWav(wave(8, [[1, 2], [3.2, 4.5], [5.5, 6.5]]));
+    expect(result.speechStart).toBeCloseTo(1, 1);
+    expect(result.speechEnd).toBeCloseTo(6.5, 1);
   });
 });
